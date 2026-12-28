@@ -29,8 +29,9 @@ import openpyxl
 import pandas as pd
 import requests
 import tkinter as tk
+from collections import Counter
 from openpyxl import Workbook
-from openpyxl.styles import PatternFill
+from openpyxl.styles import PatternFill, Font, Alignment
 from openpyxl.utils import get_column_letter
 
 import customtkinter as ctk
@@ -6022,6 +6023,724 @@ ctk.set_default_color_theme("blue")
 stop_event = threading.Event()
 
 
+# ==================================================================
+# 主单查询（customscity manifest 批量查询，整合自 query.py）
+# 输入输出统一用桌面 query.xlsx：A 列填 MAWB 主单号，B 列填预报包裹数，
+# C~Y 列由脚本写回；拿到 entry 号后逐个查 ABI messages 判断放行情况。
+# 过期/权限校验复用本文件顶部的 fetch_expiration_date / is_user_allowed。
+# ==================================================================
+EXCEL_NAME = "query.xlsx"  # 桌面上使用的 Excel 文件名
+
+# customscity API Token（接口返回 401 时说明它已失效，替换成新的即可）
+# 也可以不改文件，先用环境变量临时指定：$env:CUSTOMSCITY_TOKEN="新token" 后再运行
+API_TOKEN = "eyJhbGciOiJIUzI1NiIsInR5cCI6ImFjY2VzcyJ9.eyJpYXQiOjE3ODg0NDAxODQsImV4cCI6MTgxOTk3NjE4NCwiYXVkIjoiaHR0cHM6Ly95b3VyZG9tYWluLmNvbSIsImlzcyI6ImZlYXRoZXJzIiwic3ViIjoiNjhiMjAxOTJlNjcwMzQ4NjhkMzAxN2FjIiwianRpIjoiY2FhYmIyY2UtMWE2MS00NzkzLTg5MzQtNzEwZWRmMTAyNDlmIn0.lVRLJUKOMuuMhCmZNWNOSGrc7kZQZ9AYsvgSBkgW7JM"
+
+QUERY_URL = "https://api.customscity.com/api/manifest-query"
+LATEST_URL = "https://api.customscity.com/api/ManifestQueryLatestResponse"
+MESSAGES_URL = "https://api.customscity.com/api/messages"
+
+# 表结构：A、B 列是「你要填的」，C 列起是「脚本输出的」
+FIRST_DATA_ROW = 2      # 数据从第 2 行开始
+DECLARED_COL = 2        # B 列：预报包裹数（用户自填，脚本不清空、不改）
+OUTPUT_START_COL = 3    # 输出从 C 列开始
+UNRELEASED_COL = 15     # O 列：未放行包裹数（1C Count − 预报包裹数）
+QTY_COL = 19            # S 列：QTY
+ENTRY_COL = 22          # V 列：Entry Number
+ENTRY_COUNT_COL = 23    # W 列：Entry 数量
+RELEASE_COL = 24        # X 列：Release / ONE USG 统计
+RELEASE_TIME_COL = 25   # Y 列：放行时间
+
+HEADER_TITLES = [
+    "MAWB 主单号（请填在这一列，从第 2 行开始）",
+    "预报包裹数（请填在这一列，自己填）",
+    "Carrier Code 承运人代码（分批时换行列出各批）",
+    "Vessel 船名（分批时换行列出各批）",
+    "Voyage/Flight No 航次/航班号（分批时换行列出各批）",
+    "Arrival Date 到港日期（分批时换行列出各批）",
+    "FIRMS 代码",
+    "1D Count",
+    "1H Count",
+    "1A Count",
+    "2H Count",
+    "1I Count",
+    "2I Count",
+    "1C Count（按 house 去重）",
+    "未放行包裹数（= 1C Count − 预报包裹数；不为 0 标红）",
+    "1B Count",
+    "House 首个分单号",
+    "Port 卸货港",
+    "QTY 数量（1H+2H+1A-1I-2I-1B；非 0 标红）",
+    "1R Count",
+    "1X Count",
+    "Entry Number 报关单号（已去掉 -，多个号换行显示在同一格）",
+    "Entry 数量（本单共几个报关单号）",
+    "Release / ONE USG 数量（上一行=已 release 的 entry 数，下一行=已 ONE USG 的 entry 数；两项都等于 Entry 数量才标绿）",
+    "放行时间（全部 entry 都已放行时显示最晚一次，否则留空）",
+]
+
+COLUMN_WIDTHS = {
+    1: 36, 2: 16, 3: 20, 4: 18, 5: 22, 6: 18, 7: 14, 8: 10, 9: 10, 10: 10,
+    11: 10, 12: 10, 13: 10, 14: 10, 15: 16, 16: 10, 17: 20, 18: 14, 19: 34,
+    20: 10, 21: 10, 22: 26, 23: 12, 24: 42, 25: 24,
+}
+
+INPUT_FILL = PatternFill(start_color="FFF2CC", end_color="FFF2CC", fill_type="solid")   # 浅黄=需填写
+OUTPUT_FILL = PatternFill(start_color="DDEBF7", end_color="DDEBF7", fill_type="solid")  # 浅蓝=脚本输出
+RED_FILL = PatternFill(start_color="FF9999", end_color="FF9999", fill_type="solid")
+GREEN_FILL = PatternFill(start_color="99FF99", end_color="99FF99", fill_type="solid")
+
+# 报关单号格式：3 位口岸代码（如 8LV）+ 7~8 位数字（去横线后 10~11 位）
+ENTRY_PATTERN = re.compile(r"^[0-9A-Z]{3}\d{7,8}$")
+
+
+# Windows 控制台默认 GBK，打印 emoji 会报 UnicodeEncodeError，这里降级为替换（日志也统一用 [失败]/[提示] 文字标记）
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(errors="replace")
+    except Exception:
+        pass
+
+
+def _safe_print(text):
+    try:
+        print(text, end="", flush=True)
+    except UnicodeEncodeError:
+        encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+        print(text.encode(encoding, "replace").decode(encoding, "replace"), end="", flush=True)
+
+
+def get_token():
+    """取 API Token：优先用环境变量 CUSTOMSCITY_TOKEN，其次用文件顶部常量。"""
+    return os.environ.get("CUSTOMSCITY_TOKEN", "").strip() or API_TOKEN
+
+
+def log(message, output_text=None):
+    """统一输出：传了 output_text 就写控件，否则直接打印到控制台。"""
+    message = str(message)
+    if not message.endswith("\n"):
+        message += "\n"
+    if output_text is not None:
+        try:
+            output_text.insert("end", message)
+            output_text.yview("end")
+            return
+        except Exception:
+            pass
+    _safe_print(message)
+
+
+def get_desktop_path():
+    """返回系统中真实存在的桌面路径。"""
+    user_home = os.path.expanduser("~")
+    candidates = [
+        os.path.join(user_home, "Desktop"),
+        os.path.join(user_home, "桌面"),
+        os.path.join(user_home, "OneDrive", "Desktop"),
+        os.path.join(user_home, "OneDrive", "桌面"),
+    ]
+    return next((path for path in candidates if os.path.exists(path)), None)
+
+
+def write_header(sheet):
+    """写第 1 行标题（A/B 列=填写说明，C 列起=输出说明）并设置样式。"""
+    for col_idx, title in enumerate(HEADER_TITLES, start=1):
+        cell = sheet.cell(row=1, column=col_idx, value=title)
+        cell.font = Font(bold=True)
+        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        cell.fill = INPUT_FILL if col_idx in (1, DECLARED_COL) else OUTPUT_FILL
+    sheet.row_dimensions[1].height = 48
+    for col_idx, width in COLUMN_WIDTHS.items():
+        sheet.column_dimensions[get_column_letter(col_idx)].width = width
+    sheet.freeze_panes = "B2"
+
+
+def ensure_header(sheet):
+    """
+    保证第 1 行是标题行。
+    - 已经是标题：只刷新样式；
+    - 表里有数据但第 1 行不是标题：插入一行标题，原有数据整体下移，绝不覆盖；
+    - 空表：直接写标题。
+    """
+    first_cell = str(sheet.cell(row=1, column=1).value or "").strip()
+    if first_cell == HEADER_TITLES[0]:
+        write_header(sheet)
+        return False
+
+    row1_has_data = any(
+        str(sheet.cell(row=1, column=c).value or "").strip()
+        for c in range(1, sheet.max_column + 1)
+    )
+    inserted = bool(row1_has_data or sheet.max_row > 1)
+    if inserted:
+        sheet.insert_rows(1)
+    write_header(sheet)
+    return inserted
+
+
+def migrate_old_layout(sheet):
+    """
+    把旧版表格（23 列、B 列是 Carrier Code）升级到新布局：
+    旧表的 B~W 全是脚本输出（A 列才是用户输入），整片清空后再写新表头，
+    这样旧数据不会错位到新的 B 列（预报包裹数）。返回是否做了迁移。
+    """
+    first_cell = str(sheet.cell(row=1, column=1).value or "").strip()
+    second_cell = str(sheet.cell(row=1, column=DECLARED_COL).value or "").strip()
+    if first_cell != HEADER_TITLES[0] or not second_cell or second_cell == HEADER_TITLES[1]:
+        return False
+    for row_idx in range(FIRST_DATA_ROW, sheet.max_row + 1):
+        for col_idx in range(OUTPUT_START_COL - 1, sheet.max_column + 1):
+            cell = sheet.cell(row=row_idx, column=col_idx)
+            if cell.value is not None:
+                cell.value = None
+            if cell.fill is not None and cell.fill.fill_type is not None:
+                cell.fill = PatternFill(fill_type=None)
+    write_header(sheet)
+    return True
+
+
+def clear_output_row(sheet, row_idx):
+    """清空某一行的输出列（C~Y），避免重跑时残留旧数据。"""
+    for col_idx in range(OUTPUT_START_COL, len(HEADER_TITLES) + 1):
+        sheet.cell(row=row_idx, column=col_idx).value = None
+
+
+def clear_all_output(sheet):
+    """
+    清空第 2 行开始的全部输出列（C~Y），每轮运行前调一次，
+    避免上一轮结果残留（例如 A 列改了主单号、或删掉了几行）。
+    A 列（主单号）和 B 列（预报包裹数，用户自己填）都不动。
+    """
+    last_col = len(HEADER_TITLES)
+    for row_idx in range(FIRST_DATA_ROW, sheet.max_row + 1):
+        for col_idx in range(OUTPUT_START_COL, last_col + 1):
+            cell = sheet.cell(row=row_idx, column=col_idx)
+            if cell.value is not None:
+                cell.value = None
+            # 同时去掉 QTY / Release 等列上一轮的底色
+            if cell.fill is not None and cell.fill.fill_type is not None:
+                cell.fill = PatternFill(fill_type=None)
+
+
+def safe_save(workbook, file_path, output_text=None):
+    """保存 Excel，处理「文件被 Excel 占用」的情况。"""
+    try:
+        workbook.save(file_path)
+        return True
+    except PermissionError:
+        log(f"[失败] 无法写入 {file_path}\n   请先关闭已在 Excel 中打开的该文件，然后重新运行脚本。", output_text)
+        return False
+
+
+# ==================================================================
+# ABI messages：判断 entry 是否 98-RELEASED / 01-ONE USG
+# ==================================================================
+def get_message_window(arrival_raw):
+    """
+    根据到港日推出 /api/messages 的查询时间窗（该接口 dateFrom/dateTo 必填）。
+    到港日是 CBP 原始 YYMMDD（如 111326 → 2026-11-13），取不到就用今天。
+    """
+    base = None
+    text = str(arrival_raw or "").strip()
+    if re.fullmatch(r"\d{6}", text):
+        try:
+            base = datetime.strptime(text, "%y%m%d")
+        except ValueError:
+            base = None
+    if base is None:
+        base = datetime.now()
+    date_from = base - timedelta(days=120)
+    date_to = max(datetime.now(), base + timedelta(days=7))
+    return date_from.strftime("%Y-%m-%d"), date_to.strftime("%Y-%m-%d")
+
+
+def split_description(value):
+    """
+    messages 里的 description 是「逗号+空格」拼起来的超长字符串（不是数组），
+    这里统一切成列表；接口若改成数组也能兼容。
+    """
+    if isinstance(value, str):
+        return [seg.strip() for seg in value.split(", ") if seg.strip()]
+    if isinstance(value, (list, tuple)):
+        return [str(seg).strip() for seg in value if seg]
+    return []
+
+
+def has_status(description, code, keyword):
+    """description 里是否出现「<code> - <keyword>」这类状态（如 98 - RELEASED）。"""
+    for seg in split_description(description):
+        upper = seg.upper()
+        if upper.startswith(str(code)) and keyword in upper:
+            return True
+    return False
+
+
+def normalize_entry(value):
+    """
+    把 disposition 里的 entryNumber 规整成真正的报关单号：
+    去掉横线/空格/换行后如果不符合「3 位口岸代码 + 7~8 位数字」，返回空串。
+    接口里有些不相关的字段（如 1X 的 entryNumber = 'TRANSFER CR1'）不是报关单号，必须剔除，
+    否则会抬高 entry 数量和 Release 统计的分母。
+    """
+    text = re.sub(r"[\s\-]", "", str(value or "")).upper()
+    return text if ENTRY_PATTERN.fullmatch(text) else ""
+
+
+def parse_cbp_datetime(text):
+    """
+    messages 里的 CBPDateTime 形如 11/13/2026 06:28 AM，转成 datetime；
+    解析不了返回 None（不因为时间格式问题影响主流程）。
+    """
+    raw = str(text or "").strip()
+    if not raw:
+        return None
+    for fmt in ("%m/%d/%Y %I:%M %p", "%m/%d/%Y %H:%M", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S"):
+        try:
+            return datetime.strptime(raw, fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def query_entry_release_flags(entries, arrival_raw, token, output_text=None):
+    """
+    逐个 entry 查 /api/messages（type=ABI），判断是否出现
+    98 - RELEASED（海关放行）与 01 - ONE USG（经 ONE USG 放行）。
+    返回 {entry: {"released": True/False/None, "one_usg": True/False/None}}，
+    None 表示这条 entry 没查到（用于区分“确实没有”和“没查成”）。
+    """
+    flags = {}
+    if not entries:
+        return flags
+
+    date_from, date_to = get_message_window(arrival_raw)
+    headers = {"accept": "application/json", "Authorization": "Bearer " + token}
+    for entry in entries:
+        if stop_event.is_set():  # 点「返回」后中止剩余 entry 的检查
+            break
+        params = {
+            "dateFrom": date_from,
+            "dateTo": date_to,
+            "typeDate": "Process/CBP",
+            "type": "ABI",
+            "entryNumber": [entry],
+            "skip": 0,
+            "format": "summary",  # webhook 模式没有 description 字段，必须用 summary
+        }
+        payload = None
+        for attempt in (1, 2):
+            try:
+                response = requests.get(MESSAGES_URL, headers=headers, params=params, timeout=60)
+            except requests.exceptions.RequestException as e:
+                log(f"    [提示] {entry} 查 messages 失败（第 {attempt} 次，网络异常）：{e}", output_text)
+                continue
+            if response.status_code == 401:
+                log("[失败] 接口返回 401：API_TOKEN 已失效，请更新脚本顶部的 API_TOKEN", output_text)
+                return flags
+            if response.status_code != 200:
+                log(f"    [提示] {entry} 查 messages 失败（第 {attempt} 次）："
+                    f"{response.status_code} {response.text[:200]}", output_text)
+                continue
+            try:
+                payload = response.json()
+            except ValueError:
+                log(f"    [提示] {entry} 查 messages 返回的不是 JSON（第 {attempt} 次）", output_text)
+                continue
+            break
+
+        if payload is None:
+            flags[entry] = {"released": None, "one_usg": None, "release_time": ""}
+            continue
+
+        released = one_usg = False
+        release_times = []
+        for record in payload.get("data") or []:
+            if not isinstance(record, dict):
+                continue
+            description = record.get("description")
+            if has_status(description, "98", "RELEASED"):
+                released = True
+                # 同一个放行状态会在后续报文里反复重发，取最早一次作为实际放行时间
+                release_times.append(parse_cbp_datetime(record.get("CBPDateTime")))
+            if has_status(description, "01", "ONE USG"):
+                one_usg = True
+        known_times = sorted(t for t in release_times if t)
+        release_time = known_times[0].strftime("%Y-%m-%d %H:%M") if known_times else ""
+        flags[entry] = {"released": released, "one_usg": one_usg, "release_time": release_time}
+
+    released_total = sum(1 for f in flags.values() if f["released"])
+    usg_total = sum(1 for f in flags.values() if f["one_usg"])
+    unknown_total = sum(1 for f in flags.values() if f["released"] is None)
+    log(f"    messages 检查完成：{len(entries)} 个 entry，"
+        f"Release {released_total} 个，ONE USG {usg_total} 个"
+        + (f"，{unknown_total} 个未查到" if unknown_total else ""), output_text)
+    return flags
+
+
+# ==================================================================
+# 主功能：批量查询 MAWB 的 manifest 信息（桌面 query.xlsx 单文件输入输出）
+# ==================================================================
+def query_program(account="", password="", output_text=None):
+    # ---------- 1. 过期校验（复用本文件顶部的校验函数，account 仅在过期后才用到） ----------
+    expiration_date = fetch_expiration_date()
+    func_name = inspect.currentframe().f_code.co_name  # 自动获取当前函数名
+    if expiration_date and datetime.now() > expiration_date:
+        if not is_user_allowed(func_name, account):
+            log("程序已过期，请联系Larry获取更新版本。", output_text)
+            return
+
+    # ---------- 2. 定位桌面并准备 query.xlsx ----------
+    desktop_path = get_desktop_path()
+    if not desktop_path:
+        log("未找到有效的桌面路径", output_text)
+        return
+
+    file_path = os.path.join(desktop_path, EXCEL_NAME)
+    if not os.path.exists(file_path):
+        wb = Workbook()
+        wb.active.title = "query"
+        wb.save(file_path)
+        log(f"桌面未找到 {EXCEL_NAME}，已创建：{file_path}", output_text)
+
+    wb = openpyxl.load_workbook(file_path)
+    sheet = wb.active
+    if migrate_old_layout(sheet):
+        log("检测到旧版表格布局（B 列是 Carrier Code），已升级为「B 列填预报包裹数 + 新增未放行包裹数」的新布局，"
+            "旧输出列已清空，请重新运行以生成新结果。", output_text)
+    if ensure_header(sheet):
+        log("原文件第 1 行不是标题，已插入一行标题，原有数据整体下移一行。", output_text)
+    # 每次运行先把上一轮的结果列（C~Y）全部清空，避免残留
+    clear_all_output(sheet)
+    if not safe_save(wb, file_path, output_text):
+        return
+
+    # ---------- 3. 读取 A 列待查询主单号 ----------
+    mawb_rows = []  # [(行号, 主单号), ...]
+    seen = set()
+    for row_idx in range(FIRST_DATA_ROW, sheet.max_row + 1):
+        raw = sheet.cell(row=row_idx, column=1).value
+        if raw is None:
+            continue
+        mawb = str(raw).strip()
+        if not mawb or mawb.lower() in ("nan", "none"):
+            continue
+        # 主单号里夹的 - / 空格 / 不可见字符统一去掉（接口本身也会去掉 -）
+        mawb = re.sub(r"[\s\-]", "", mawb)
+        if mawb in seen:
+            log(f"[提示] 第 {row_idx} 行 {mawb} 重复，已跳过", output_text)
+            continue
+        seen.add(mawb)
+        mawb_rows.append((row_idx, mawb))
+
+    if not mawb_rows:
+        log(
+            f"Excel 里还没有待查询的主单号。\n"
+            f"请在桌面 {EXCEL_NAME} 的 A 列（从第 {FIRST_DATA_ROW} 行开始）填入 MAWB 主单号，"
+            f"B 列可选填预报包裹数，保存后重新点「开始任务」。",
+            output_text,
+        )
+        return
+
+    log(f"共读取到 {len(mawb_rows)} 个主单号：{', '.join(m for _, m in mawb_rows)}", output_text)
+
+    # ---------- 4. 内部辅助函数 ----------
+    def createquery(token, mawb):
+        """下发一条查询任务。"""
+        headers = {
+            "accept": "application/json",
+            "Authorization": "Bearer " + token,
+            "Content-Type": "application/json",
+        }
+        data = {
+            "type": "AWBNUMBER",
+            "masterBOLNumber": mawb,
+            "houseBOLNumber": "null",
+            "limitOutputOption": "",
+            "requestRelatedBOL": False,
+            "requestBOLAndEntryInformation": False,
+        }
+        try:
+            response = requests.post(QUERY_URL, headers=headers, json=data, timeout=30)
+        except requests.exceptions.RequestException as e:
+            log(f"[提示] {mawb} 提交查询失败（网络异常）：{e}", output_text)
+            return False
+        if response.status_code == 401:
+            log("[失败] 接口返回 401：API_TOKEN 已失效，请更新脚本顶部的 API_TOKEN", output_text)
+            return False
+        # 提交成功时接口返回 201（manifest-query created），200/202 也归为成功
+        if response.status_code not in (200, 201, 202):
+            log(f"[提示] {mawb} 提交查询失败：{response.status_code} {response.text[:200]}", output_text)
+            return False
+        return True
+
+    def checkstatus(token, mawb):
+        """轮询最新结果，最多等 50 分钟（600 次 × 5 秒）；点「返回」可提前中止。"""
+        params = {"type": "AWBNUMBER", "masterBOLNumber": mawb}
+        headers = {"accept": "application/json", "Authorization": "Bearer " + token}
+        max_retries = 600
+        for attempt in range(1, max_retries + 1):
+            if stop_event.is_set():
+                log(f"[提示] 收到停止信号，中止 {mawb} 的等待", output_text)
+                return None
+            try:
+                response = requests.get(LATEST_URL, headers=headers, params=params, timeout=30)
+                if response.status_code == 200:
+                    response_data = response.json()
+                    if response_data.get("message") == "No response yet":
+                        if attempt % 12 == 0:  # 每分钟提示一次
+                            log(f"    {mawb} 仍在等待回执（已等待约 {attempt * 5 // 60} 分钟）...", output_text)
+                        stop_event.wait(5)
+                        continue
+                    return response_data
+                if response.status_code == 401:
+                    log("[失败] 接口返回 401：API_TOKEN 已失效，请更新脚本顶部的 API_TOKEN", output_text)
+                    return None
+                stop_event.wait(5)
+            except requests.exceptions.RequestException as e:
+                log(f"请求异常（{mawb}）：{e}", output_text)
+                stop_event.wait(5)
+        log(f"[失败] {mawb} 超过最大等待时间仍未取到结果", output_text)
+        return None
+
+    def extract_and_write_row(sheet, row_idx, response_data, mawb):
+        """把接口返回的记录解析后写回 Excel 的同一行（分批主单会把各批数据汇总求和）。"""
+        try:
+            raw_records = response_data["data"]["response"]
+        except (KeyError, TypeError):
+            raw_records = None
+        if not isinstance(raw_records, list) or not raw_records:
+            log(f"[失败] {mawb} 返回数据里没有 manifest 记录，跳过", output_text)
+            return False
+
+        # 接口找不到单号时会回 errorMessage（如 122-BILL NBR NOT ON FILE），这类记录不参与汇总
+        records = []
+        for rec in raw_records:
+            if not isinstance(rec, dict):
+                continue
+            error_msg = str(rec.get("errorMessage") or "").strip()
+            if error_msg:
+                log(f"[失败] {mawb} 接口返回错误：{error_msg}", output_text)
+                continue
+            records.append(rec)
+        if not records:
+            return False
+
+        # masterPartIndicator 有值 = 该主单分批发货（A/B/…），各批都要汇总
+        if len(records) > 1:
+            parts = ", ".join(str(rec.get("masterPartIndicator") or "?") for rec in records)
+            log(f"[提示] {mawb} 是分批主单，共 {len(records)} 批（{parts}），各批数据已汇总求和", output_text)
+        elif records[0].get("masterPartIndicator"):
+            log(f"[提示] {mawb} 带分批标识 {records[0].get('masterPartIndicator')}，但接口只返回了 1 批", output_text)
+
+        def pick(func):
+            """按批顺序取字段：各批相同就显示一个，不同就换行全部列出（不丢信息）。"""
+            values = []
+            for rec in records:
+                try:
+                    value = func(rec)
+                except Exception:
+                    value = None
+                value = str(value or "").strip()
+                if value and value not in values:
+                    values.append(value)
+            return "\n".join(values) if values else "N/A"
+
+        def first_house_of(rec):
+            houses = rec.get("houses") or []
+            return houses[0] if houses else {}
+
+        carrier_code = pick(lambda r: first_house_of(r).get("importingCarrierCode") or r.get("importingCarrierCode"))
+        vessel = pick(lambda r: str(r.get("importingVesselCodeOrImpConveyanceName") or "").split()[0])
+        voyage_flight_no = pick(lambda r: first_house_of(r).get("flightNumber") or r.get("flightNumber"))
+        arrival_date = pick(lambda r: r.get("wr1DateOfArrival"))
+        firms = pick(lambda r: r.get("firmsCode"))
+        actual_port_of_unlading = pick(lambda r: r.get("manifestedPortOfUnlading"))
+        hawb_number = first_house_of(records[0]).get("hawbNumber") or "N/A"
+
+        # 统计各个 dispositionCode（各批全部累加）
+        # - 1C：按 house 去重，一个 house 只算 1 个（跨批重复的同一 house 也只算 1 个）
+        # - 其它码：只去掉「完全相同的重复报文」（同 house + 同码 + 同 entry + 同日期 + 同时间），
+        #   同一 house 的多个不同事件不合并，逐个计数
+        code_counts = Counter()
+        houses_with_1c = set()
+        seen_events = set()
+        for rec in records:
+            for house in rec.get("houses") or []:
+                awb_number = house.get("awbNumber", "N/A")
+                hawb = str(house.get("hawbNumber") or "").strip()
+                for disp in house.get("dispositionMsg") or []:
+                    try:
+                        code = disp["dispositionCode"]
+                    except Exception as e:
+                        log(f"dispositionMsg 解析错误：{e}", output_text)
+                        continue
+                    if code == "1C":
+                        houses_with_1c.add(hawb or awb_number)
+                        continue
+                    event_key = (
+                        hawb, str(code), str(disp.get("entryNumber") or ""),
+                        str(disp.get("dispositionActionDate") or ""),
+                        str(disp.get("dispositionActionTime") or ""),
+                    )
+                    if event_key in seen_events:
+                        continue
+                    seen_events.add(event_key)
+                    code_counts[code] += 1
+                    if code in ["1H", "1A", "2H", "1I", "2I", "1B"]:
+                        log(f"{awb_number} {hawb or 'N/A'} {code} {event_key[3]} {event_key[4]}", output_text)
+
+        count_1c = len(houses_with_1c)
+        count_1d = code_counts.get("1D", 0)
+        count_1h = code_counts.get("1H", 0)
+        count_1a = code_counts.get("1A", 0)
+        count_2h = code_counts.get("2H", 0)
+        count_1i = code_counts.get("1I", 0)
+        count_2i = code_counts.get("2I", 0)
+        count_1b = code_counts.get("1B", 0)
+        count_1r = code_counts.get("1R", 0)
+        count_1x = code_counts.get("1X", 0)
+
+        qty = count_1h + count_2h + count_1a - count_1i - count_2i - count_1b
+
+        # 未放行包裹数 = 1C Count − 预报包裹数（B 列，用户自填）；B 列没填就留空不标色
+        declared_raw = sheet.cell(row=row_idx, column=DECLARED_COL).value
+        declared = None
+        if declared_raw not in (None, ""):
+            try:
+                declared = float(str(declared_raw).replace(",", "").strip())
+            except ValueError:
+                log(f"[提示] 第 {row_idx} 行 B 列「预报包裹数」不是数字（{declared_raw!r}），未放行包裹数留空", output_text)
+                declared = None
+        unreleased = None
+        if declared is not None:
+            unreleased = count_1c - declared
+            if float(unreleased).is_integer():
+                unreleased = int(unreleased)
+
+        # 收集所有 entry 号（报关单号，含全部批次），去掉横线后去重，换行写进一格
+        entry_numbers = []
+        candidates = []
+        for rec in records:
+            candidates.append(rec.get("entryNumber"))
+            for msg in rec.get("statusMsg") or []:
+                if isinstance(msg, dict):
+                    candidates.append(msg.get("entryNumber"))
+            for house in rec.get("houses") or []:
+                for disp in house.get("dispositionMsg") or []:
+                    candidates.append(disp.get("entryNumber"))
+        for raw_entry in candidates:
+            entry = normalize_entry(raw_entry)
+            if entry:
+                entry_numbers.append(entry)
+
+        unique_entries = sorted(set(e for e in entry_numbers if e))
+        entry_text = "\n".join(unique_entries)
+
+        # 逐个 entry 查 ABI messages：是否 98-RELEASED / 01-ONE USG
+        arrival_for_window = next(
+            (str(rec.get("wr1DateOfArrival") or "") for rec in records if str(rec.get("wr1DateOfArrival") or "")), "")
+        release_flags = query_entry_release_flags(unique_entries, arrival_for_window, token, output_text)
+        entry_count = len(unique_entries)
+        released_count = usg_count = 0
+        if entry_count:
+            released_count = sum(1 for f in release_flags.values() if f["released"])
+            usg_count = sum(1 for f in release_flags.values() if f["one_usg"])
+            unknown_count = sum(1 for f in release_flags.values() if f["released"] is None)
+            release_text = f"{released_count} 个 Release\n{usg_count} 个 ONE USG"
+            if unknown_count:
+                release_text += f"\n（{unknown_count} 个未查到）"
+        else:
+            release_text = ""
+
+        # 放行时间：要所有 entry 都放行才算，多 entry 只保留最晚一次；否则留空
+        release_time_value = None
+        if entry_count and released_count == entry_count:
+            known_times = sorted(
+                f["release_time"] for f in release_flags.values() if f.get("release_time")
+            )
+            if known_times:
+                release_time_value = datetime.strptime(known_times[-1], "%Y-%m-%d %H:%M")
+
+        values = [
+            carrier_code, vessel, voyage_flight_no, arrival_date, firms,
+            count_1d, count_1h, count_1a, count_2h, count_1i, count_2i, count_1c,
+            unreleased, count_1b, hawb_number, actual_port_of_unlading, qty, count_1r, count_1x,
+            entry_text, entry_count, release_text, release_time_value,
+        ]
+        for offset, value in enumerate(values):
+            sheet.cell(row=row_idx, column=OUTPUT_START_COL + offset, value=value)
+
+        # 文本列（Carrier~FIRMS）：分批时多行显示
+        for col_idx in range(OUTPUT_START_COL, OUTPUT_START_COL + 5):
+            sheet.cell(row=row_idx, column=col_idx).alignment = Alignment(
+                horizontal="left", vertical="top", wrap_text=True)
+
+        # 未放行包裹数：不为 0 标红；0 标绿；B 列未填则不上色
+        unreleased_cell = sheet.cell(row=row_idx, column=UNRELEASED_COL)
+        unreleased_cell.alignment = Alignment(horizontal="center", vertical="top")
+        unreleased_cell.font = Font(bold=True)
+        if unreleased is None:
+            unreleased_cell.fill = PatternFill(fill_type=None)
+        else:
+            unreleased_cell.fill = GREEN_FILL if unreleased == 0 else RED_FILL
+
+        qty_cell = sheet.cell(row=row_idx, column=QTY_COL)
+        qty_cell.fill = RED_FILL if qty != 0 else GREEN_FILL
+        qty_cell.font = Font(bold=True)
+
+        # Entry Number 格：保留换行显示
+        entry_cell = sheet.cell(row=row_idx, column=ENTRY_COL)
+        entry_cell.alignment = Alignment(horizontal="left", vertical="top", wrap_text=True)
+
+        # Entry 数量：居中
+        count_cell = sheet.cell(row=row_idx, column=ENTRY_COUNT_COL)
+        count_cell.alignment = Alignment(horizontal="center", vertical="top")
+
+        # Release / ONE USG：换行显示；两项数量都等于 entry 数量才标绿，否则标红
+        release_cell = sheet.cell(row=row_idx, column=RELEASE_COL)
+        release_cell.alignment = Alignment(horizontal="left", vertical="top", wrap_text=True)
+        if entry_count:
+            all_done = (released_count == entry_count) and (usg_count == entry_count)
+            release_cell.fill = GREEN_FILL if all_done else RED_FILL
+        else:
+            release_cell.fill = PatternFill(fill_type=None)
+
+        # 放行时间：单个时间，按真日期存，方便排序/筛选
+        release_time_cell = sheet.cell(row=row_idx, column=RELEASE_TIME_COL)
+        release_time_cell.alignment = Alignment(horizontal="center", vertical="top")
+        if release_time_value is not None:
+            release_time_cell.number_format = "yyyy-mm-dd hh:mm"
+        return True
+
+    # ---------- 5. 先批量下发所有查询 ----------
+    token = get_token()
+    for _, mawb in mawb_rows:
+        if stop_event.is_set():
+            break
+        createquery(token, mawb)
+
+    # ---------- 6. 逐个取回结果并写回 Excel ----------
+    success, failed = 0, []
+    for idx, (row_idx, mawb) in enumerate(mawb_rows, start=1):
+        if stop_event.is_set():
+            log("[提示] 收到停止信号，剩余主单号本轮不再查询", output_text)
+            break
+        log(f"[{idx}/{len(mawb_rows)}] 等待 {mawb} 的查询结果 ...", output_text)
+        clear_output_row(sheet, row_idx)
+        response_data = checkstatus(token, mawb)
+        if response_data is None:
+            failed.append(mawb)
+        elif extract_and_write_row(sheet, row_idx, response_data, mawb):
+            success += 1
+        else:
+            failed.append(mawb)
+        if not safe_save(wb, file_path, output_text):
+            return
+
+    log("========== 全部完成 ==========", output_text)
+    log(f"成功 {success} 个，失败 {len(failed)} 个{('：' + ', '.join(failed)) if failed else ''}", output_text)
+    log(f"结果文件：{file_path}", output_text)
+
+
 def start_program(account, password, output_text, task_type, mode=None):
     stop_event.clear()  # 清除停止事件，准备开始任务
 
@@ -6068,6 +6787,8 @@ def start_program(account, password, output_text, task_type, mode=None):
         tax_compare_broker(output_text)
     if task_type == "daily report":
         daily_report(output_text)
+    if task_type == "主单查询":  # 新增：customscity 舱单批量查询（桌面 query.xlsx）
+        query_program(account, password, output_text)
     # 登录界面
 
 
@@ -6151,8 +6872,9 @@ def show_main_window(account, password):
                   ("节点上传", lambda: switch_to_task("节点上传")),
                   ("创建节点任务", lambda: switch_to_task("创建节点任务")),
                   ("批次关税核对", lambda: switch_to_task("批次关税核对")),
-                  ("daily report", lambda: switch_to_task("daily report"))
-              ] + [("未解锁功能", None)] * 6  # 调整未解锁功能的数量
+                  ("daily report", lambda: switch_to_task("daily report")),
+                  ("主单查询", lambda: switch_to_task("主单查询"))  # 新增
+              ] + [("未解锁功能", None)] * 5  # 调整未解锁功能的数量
 
     def create_button(parent, text, command=None):
         return ctk.CTkButton(
